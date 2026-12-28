@@ -3066,9 +3066,7 @@
     titleInput.focus();
   });
   document.getElementById('taskModalClose').addEventListener('click', closeTaskModal);
-  taskModalOverlay.addEventListener('click', (e) => {
-    if(e.target.id === 'taskModalOverlay') closeTaskModal();
-  });
+  // 新增／編輯表單不因點擊背景而關閉，避免誤觸時遺失已填內容
 
   function startEdit(id, presetScope){
     const t = tasks.find(x => x.id === id);
@@ -3750,8 +3748,6 @@
       closeHoldModal();
       closeItemDetailModal();
       closeSeriesDeleteModal();
-      if(taskModalOverlay.style.display === 'flex') closeTaskModal();
-      if(document.getElementById('loanModalOverlay').style.display === 'flex') closeLoanModal();
       if(document.getElementById('loanReturnModalOverlay').style.display === 'flex') closeLoanReturnModal();
     }
   });
@@ -3805,9 +3801,7 @@
     loanContractNameInput.focus();
   });
   document.getElementById('loanModalClose').addEventListener('click', closeLoanModal);
-  loanModalOverlay.addEventListener('click', (e) => {
-    if(e.target.id === 'loanModalOverlay') closeLoanModal();
-  });
+  // 新增／編輯表單不因點擊背景而關閉，避免誤觸時遺失已填內容
   loanCancelEditBtn.addEventListener('click', closeLoanModal);
 
   function startEditLoan(id){
