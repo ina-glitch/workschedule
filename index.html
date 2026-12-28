@@ -1165,6 +1165,16 @@
     .cal-week{ height:80px; --cell-pad:5px; --lane-h:17px; }
     .chip{ font-size:9.5px; }
   }
+  .cal-picker{ position:relative; }
+  .cal-btn{ min-width:38px; height:38px; padding:0 10px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--ink); font:600 15px 'Space Grotesk',sans-serif; cursor:pointer; }
+  .cal-btn:hover{ background:var(--low-bg); }
+  .cal-title{ min-width:150px; font-size:17px; }
+  .cal-pop{ position:absolute; top:44px; left:50%; transform:translateX(-50%); z-index:30; width:240px; padding:10px; background:var(--card); border:1px solid var(--line); border-radius:12px; box-shadow:0 8px 24px rgba(28,35,51,.16); }
+  .cal-pop[hidden]{ display:none; }
+  .cal-pop-year{ display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; }
+  .cal-pop-months{ display:grid; grid-template-columns:repeat(3,1fr); gap:6px; }
+  .cal-pop-months .now{ border-color:var(--teal); color:var(--teal); }
+  .cal-pop-months .selected{ background:var(--ink); border-color:var(--ink); color:#fff; }
 </style>
 </head>
 <body>
@@ -1417,8 +1427,19 @@
     <!-- calendar view -->
     <div id="calendarWrap">
       <div class="cal-nav">
-        <select class="cal-select" id="calYearSelect"></select>
-        <select class="cal-select" id="calMonthSelect"></select>
+        <button type="button" class="cal-btn" id="calPrev" aria-label="上個月">‹</button>
+        <div class="cal-picker">
+          <button type="button" class="cal-btn cal-title" id="calTitle" aria-expanded="false" aria-controls="calPop"></button>
+          <div class="cal-pop" id="calPop" hidden>
+            <div class="cal-pop-year">
+              <button type="button" class="cal-btn" id="calYearPrev" aria-label="上一年">‹</button>
+              <b id="calPopYear"></b>
+              <button type="button" class="cal-btn" id="calYearNext" aria-label="下一年">›</button>
+            </div>
+            <div class="cal-pop-months" id="calPopMonths"></div>
+          </div>
+        </div>
+        <button type="button" class="cal-btn" id="calNext" aria-label="下個月">›</button>
         <button class="nav-btn today-btn" id="calToday">今天</button>
       </div>
 
@@ -1650,15 +1671,7 @@
   // ==== Supabase 設定：請填入你自己專案的 Project URL 與 anon public key ====
   const SUPABASE_URL = 'https://svcsjkvzzddimfqjxwvj.supabase.co';
   const SUPABASE_ANON_KEY = 'sb_publishable_-mDe3WCxiH3lJ_Awh9TBkQ_XNM34QFY';
-  let writing=0,writeVersion=0;
-  async function syncFetch(input,options){
-    const method=String(options?.method||input?.method||'GET').toUpperCase();
-    if(method==='GET'||method==='HEAD')return fetch(input,options);
-    writing++;writeVersion++;
-    try{return await fetch(input,options);}
-    finally{writing--;writeVersion++;requestSync();}
-  }
-  const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY,{global:{fetch:syncFetch}});
+  const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
   const TABLE = 'tasks';
   const LOAN_TABLE = 'contract_loans';
 
@@ -2372,23 +2385,15 @@
     Object.values(map).forEach(arr => arr.sort((a,b) => compareByUrgency(a.task,b.task)));
   }
 
-  function populateCalSelects(year, month){
-    const yearSelect = document.getElementById('calYearSelect');
-    const monthSelect = document.getElementById('calMonthSelect');
-    const nowYear = new Date().getFullYear();
-    let minYear = nowYear - 5, maxYear = nowYear + 5;
-    if(year < minYear) minYear = year;
-    if(year > maxYear) maxYear = year;
-    let yearsHtml = '';
-    for(let y=minYear; y<=maxYear; y++){
-      yearsHtml += `<option value="${y}"${y===year?' selected':''}>${y} 年</option>`;
-    }
-    yearSelect.innerHTML = yearsHtml;
-    let monthsHtml = '';
-    for(let m=0;m<12;m++){
-      monthsHtml += `<option value="${m}"${m===month?' selected':''}>${m+1} 月</option>`;
-    }
-    monthSelect.innerHTML = monthsHtml;
+  let calPopYearValue = new Date().getFullYear();
+  function updateCalNav(){
+    const y = calRefDate.getFullYear(), m = calRefDate.getMonth(), now = new Date();
+    document.getElementById('calTitle').textContent = `${y} 年 ${m+1} 月 ▾`;
+    document.getElementById('calPopYear').textContent = `${calPopYearValue} 年`;
+    document.querySelectorAll('#calPopMonths button').forEach((b,i) => {
+      b.classList.toggle('selected', calPopYearValue === y && i === m);
+      b.classList.toggle('now', calPopYearValue === now.getFullYear() && i === now.getMonth());
+    });
   }
 
   // ---- 連續工作（延續多日系列）在日曆上畫成跨日期的直條 ----
@@ -2467,7 +2472,7 @@
     addLoanEntriesToMap(map);
     const year = calRefDate.getFullYear();
     const month = calRefDate.getMonth();
-    populateCalSelects(year, month);
+    updateCalNav();
 
     const firstWeekday = new Date(year, month, 1).getDay();
     const daysInMonth = new Date(year, month+1, 0).getDate();
@@ -3692,15 +3697,36 @@
   });
   document.getElementById('listSortSelect').addEventListener('change', renderAll);
 
-  // ---- calendar nav (year / month dropdowns) ----
-  document.getElementById('calYearSelect').addEventListener('change', (e) => {
-    calRefDate = new Date(Number(e.target.value), calRefDate.getMonth(), 1);
+  // ---- calendar nav (前後月箭頭 + 月份面板) ----
+  const calTitle = document.getElementById('calTitle');
+  const calPop = document.getElementById('calPop');
+  const calPopMonths = document.getElementById('calPopMonths');
+  calPopMonths.innerHTML = Array.from({length:12}, (_,i) => `<button type="button" class="cal-btn" data-month="${i}">${i+1} 月</button>`).join('');
+  function setCalPop(open){
+    calPop.hidden = !open;
+    calTitle.setAttribute('aria-expanded', open);
+  }
+  function goMonth(year, month){
+    calRefDate = new Date(year, month, 1);
     renderAll();
+  }
+  document.getElementById('calPrev').addEventListener('click', () => goMonth(calRefDate.getFullYear(), calRefDate.getMonth()-1));
+  document.getElementById('calNext').addEventListener('click', () => goMonth(calRefDate.getFullYear(), calRefDate.getMonth()+1));
+  calTitle.addEventListener('click', () => {
+    calPopYearValue = calRefDate.getFullYear();
+    updateCalNav();
+    setCalPop(calPop.hidden);
   });
-  document.getElementById('calMonthSelect').addEventListener('change', (e) => {
-    calRefDate = new Date(calRefDate.getFullYear(), Number(e.target.value), 1);
-    renderAll();
+  document.getElementById('calYearPrev').addEventListener('click', () => { calPopYearValue--; updateCalNav(); });
+  document.getElementById('calYearNext').addEventListener('click', () => { calPopYearValue++; updateCalNav(); });
+  calPopMonths.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if(!b) return;
+    setCalPop(false);
+    goMonth(calPopYearValue, Number(b.dataset.month));
   });
+  document.addEventListener('click', (e) => { if(!e.target.closest('.cal-picker')) setCalPop(false); });
+  document.addEventListener('keydown', (e) => { if(e.key === 'Escape') setCalPop(false); });
   document.getElementById('calToday').addEventListener('click', () => {
     calRefDate = new Date();
     renderAll();
@@ -3999,80 +4025,6 @@
     if(delBtn){ deleteLoan(delBtn.dataset.id); }
   });
 
-
-  // INA live sync v1. Reconcile server snapshots without reloading the page.
-  let ready=false, reading=false, pending=false;
-  const editing=()=>Array.from(document.querySelectorAll('.modal-overlay')).some(el=>el.getClientRects().length);
-  function normalizeRows(tasks, loans){
-      tasks.forEach(t => {
-        if(t.source === undefined || t.source === null) t.source = '';
-        if(t.category === undefined || t.category === null) t.category = '';
-        if(t.progress === undefined || t.progress === null) t.progress = '';
-        t.completedAt = t.completed_at || null;
-        t.completeNote = t.complete_note || '';
-        t.onHold = !!t.on_hold;
-        t.holdNote = t.hold_note || '';
-        t.seriesId = t.series_id || '';
-        // migrate old urgency values (high/mid/low) to new scheme
-        if(t.urgency === 'mid') t.urgency = 'normal';
-        if(t.urgency === 'low') t.urgency = 'note';
-        if(!urgencyLabel[t.urgency]) t.urgency = 'normal';
-        // migrate old datetime values to date-only
-        if(t.received && t.received.includes('T')) t.received = t.received.split('T')[0];
-        if(t.deadline && typeof t.deadline === 'string' && t.deadline.includes('T')) t.deadline = t.deadline.split('T')[0];
-      });
-      loans.forEach(l => {
-        if(l.department === undefined || l.department === null) l.department = '';
-        if(l.purpose === undefined || l.purpose === null) l.purpose = '';
-        if(l.note === undefined || l.note === null) l.note = '';
-        l.expectedReturn = l.expected_return || null;
-        l.returnDate = l.return_date || null;
-        l.returnNote = l.return_note || '';
-      });
-
-  }
-  const fingerprint=rows=>JSON.stringify(rows.map(r=>JSON.stringify(r,Object.keys(r).sort())).sort());
-  async function reconcile(){
-    if(!ready || reading || writing || editing() || document.hidden){pending=true;return;}
-    pending=false;
-    reading=true;
-    const revision=writeVersion;
-    const before=JSON.stringify([tasks,loans]);
-    const controller=new AbortController();
-    const timeout=setTimeout(()=>controller.abort(),12000);
-    try{
-      const results=await Promise.all([
-        sb.from(TABLE).select('*').order('received',{ascending:false}).abortSignal(controller.signal),
-        sb.from(LOAN_TABLE).select('*').order('loan_date',{ascending:false}).abortSignal(controller.signal)
-      ]);
-      if(writing || writeVersion!==revision || editing() || before!==JSON.stringify([tasks,loans])){pending=true;return;}
-      const [a,b]=results.map(r=>r.error || !Array.isArray(r.data)?null:r.data);
-      normalizeRows(a||[],b||[]);
-      const taskChange=a && fingerprint(a)!==fingerprint(tasks);
-      const loanChange=b && fingerprint(b)!==fingerprint(loans);
-      if(a)tasks=a;
-      if(b)loans=b;
-      if(taskChange || loanChange){renderAll();renderContractAll();}
-      try{if(a)saveLocalBackup();if(b)saveLoanLocalBackup();}catch(err){console.warn(err);}
-      document.documentElement.dataset.inaSync=a&&b?'ok':'partial';
-    }catch(err){console.warn('同步稍後重試',err);}
-    finally{clearTimeout(timeout);reading=false;}
-  }
-  let scheduled;
-  function requestSync(){clearTimeout(scheduled);scheduled=setTimeout(reconcile,350);}
-  window.addEventListener('online',requestSync);
-  window.addEventListener('focus',requestSync);
-  document.addEventListener('visibilitychange',()=>{if(!document.hidden)requestSync();});
-  document.addEventListener('click',()=>{if(pending&&!editing())requestSync();});
-  setInterval(reconcile,15000);
-  function startSync(){
-    ready=true;
-    requestSync();
-    const channel=sb.channel('ina-schedule-live-v1');
-    for(const table of [TABLE,LOAN_TABLE])
-      channel.on('postgres_changes',{event:'*',schema:'public',table},requestSync);
-    channel.subscribe(state=>{if(state==='SUBSCRIBED')requestSync();});
-  }
   // refresh periodically so overdue badges / calendar stay live
   setInterval(() => { renderAll(); renderContractAll(); }, 60000);
 
@@ -4081,7 +4033,6 @@
     await loadLoans();
     renderAll();
     renderContractAll();
-    startSync();
   })();
 })();
 </script>
