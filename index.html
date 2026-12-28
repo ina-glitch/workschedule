@@ -1650,7 +1650,15 @@
   // ==== Supabase 設定：請填入你自己專案的 Project URL 與 anon public key ====
   const SUPABASE_URL = 'https://svcsjkvzzddimfqjxwvj.supabase.co';
   const SUPABASE_ANON_KEY = 'sb_publishable_-mDe3WCxiH3lJ_Awh9TBkQ_XNM34QFY';
-  const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  let writing=0,writeVersion=0;
+  async function syncFetch(input,options){
+    const method=String(options?.method||input?.method||'GET').toUpperCase();
+    if(method==='GET'||method==='HEAD')return fetch(input,options);
+    writing++;writeVersion++;
+    try{return await fetch(input,options);}
+    finally{writing--;writeVersion++;requestSync();}
+  }
+  const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY,{global:{fetch:syncFetch}});
   const TABLE = 'tasks';
   const LOAN_TABLE = 'contract_loans';
 
@@ -3991,6 +3999,80 @@
     if(delBtn){ deleteLoan(delBtn.dataset.id); }
   });
 
+
+  // INA live sync v1. Reconcile server snapshots without reloading the page.
+  let ready=false, reading=false, pending=false;
+  const editing=()=>Array.from(document.querySelectorAll('.modal-overlay')).some(el=>el.getClientRects().length);
+  function normalizeRows(tasks, loans){
+      tasks.forEach(t => {
+        if(t.source === undefined || t.source === null) t.source = '';
+        if(t.category === undefined || t.category === null) t.category = '';
+        if(t.progress === undefined || t.progress === null) t.progress = '';
+        t.completedAt = t.completed_at || null;
+        t.completeNote = t.complete_note || '';
+        t.onHold = !!t.on_hold;
+        t.holdNote = t.hold_note || '';
+        t.seriesId = t.series_id || '';
+        // migrate old urgency values (high/mid/low) to new scheme
+        if(t.urgency === 'mid') t.urgency = 'normal';
+        if(t.urgency === 'low') t.urgency = 'note';
+        if(!urgencyLabel[t.urgency]) t.urgency = 'normal';
+        // migrate old datetime values to date-only
+        if(t.received && t.received.includes('T')) t.received = t.received.split('T')[0];
+        if(t.deadline && typeof t.deadline === 'string' && t.deadline.includes('T')) t.deadline = t.deadline.split('T')[0];
+      });
+      loans.forEach(l => {
+        if(l.department === undefined || l.department === null) l.department = '';
+        if(l.purpose === undefined || l.purpose === null) l.purpose = '';
+        if(l.note === undefined || l.note === null) l.note = '';
+        l.expectedReturn = l.expected_return || null;
+        l.returnDate = l.return_date || null;
+        l.returnNote = l.return_note || '';
+      });
+
+  }
+  const fingerprint=rows=>JSON.stringify(rows.map(r=>JSON.stringify(r,Object.keys(r).sort())).sort());
+  async function reconcile(){
+    if(!ready || reading || writing || editing() || document.hidden){pending=true;return;}
+    pending=false;
+    reading=true;
+    const revision=writeVersion;
+    const before=JSON.stringify([tasks,loans]);
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),12000);
+    try{
+      const results=await Promise.all([
+        sb.from(TABLE).select('*').order('received',{ascending:false}).abortSignal(controller.signal),
+        sb.from(LOAN_TABLE).select('*').order('loan_date',{ascending:false}).abortSignal(controller.signal)
+      ]);
+      if(writing || writeVersion!==revision || editing() || before!==JSON.stringify([tasks,loans])){pending=true;return;}
+      const [a,b]=results.map(r=>r.error || !Array.isArray(r.data)?null:r.data);
+      normalizeRows(a||[],b||[]);
+      const taskChange=a && fingerprint(a)!==fingerprint(tasks);
+      const loanChange=b && fingerprint(b)!==fingerprint(loans);
+      if(a)tasks=a;
+      if(b)loans=b;
+      if(taskChange || loanChange){renderAll();renderContractAll();}
+      try{if(a)saveLocalBackup();if(b)saveLoanLocalBackup();}catch(err){console.warn(err);}
+      document.documentElement.dataset.inaSync=a&&b?'ok':'partial';
+    }catch(err){console.warn('同步稍後重試',err);}
+    finally{clearTimeout(timeout);reading=false;}
+  }
+  let scheduled;
+  function requestSync(){clearTimeout(scheduled);scheduled=setTimeout(reconcile,350);}
+  window.addEventListener('online',requestSync);
+  window.addEventListener('focus',requestSync);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)requestSync();});
+  document.addEventListener('click',()=>{if(pending&&!editing())requestSync();});
+  setInterval(reconcile,15000);
+  function startSync(){
+    ready=true;
+    requestSync();
+    const channel=sb.channel('ina-schedule-live-v1');
+    for(const table of [TABLE,LOAN_TABLE])
+      channel.on('postgres_changes',{event:'*',schema:'public',table},requestSync);
+    channel.subscribe(state=>{if(state==='SUBSCRIBED')requestSync();});
+  }
   // refresh periodically so overdue badges / calendar stay live
   setInterval(() => { renderAll(); renderContractAll(); }, 60000);
 
@@ -3999,6 +4081,7 @@
     await loadLoans();
     renderAll();
     renderContractAll();
+    startSync();
   })();
 })();
 </script>
