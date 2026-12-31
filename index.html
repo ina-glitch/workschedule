@@ -1671,45 +1671,92 @@
   // ==== Supabase 設定：請填入你自己專案的 Project URL 與 anon public key ====
   const SUPABASE_URL = 'https://svcsjkvzzddimfqjxwvj.supabase.co';
   const SUPABASE_ANON_KEY = 'sb_publishable_-mDe3WCxiH3lJ_Awh9TBkQ_XNM34QFY';
-  const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+  let writing=0,writeVersion=0;
+  async function syncFetch(input,options){
+    const method=String(options?.method||input?.method||'GET').toUpperCase();
+    if(method==='GET'||method==='HEAD')return fetch(input,{...options,cache:'no-store'});
+    writing++;writeVersion++;
+    try{return await fetch(input,options);}
+    finally{writing--;writeVersion++;requestSync();}
+  }
+  const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY,{global:{fetch:syncFetch}});
   const TABLE = 'tasks';
   const LOAN_TABLE = 'contract_loans';
 
-  // Some fields (category / completed_at / complete_note) are newer additions.
-  // If the Supabase table hasn't had those columns added yet, PostgREST returns
-  // an "unknown column" error. Rather than failing the whole save, we detect
-  // that specific error, drop the offending column from the payload, and retry
-  // — so core fields still save even before the table is migrated.
-  function extractMissingColumn(error){
-    if(!error || !error.message) return null;
-    const m = /Could not find the '([\w]+)' column/i.exec(error.message)
-      || /column "?([\w]+)"? .*does not exist/i.exec(error.message);
-    return m ? m[1] : null;
+
+  // Keep the original database values, including NULL, separate from UI defaults.
+  const originals=new Map();
+  function remember(table,rows){
+    for(const row of rows)originals.set(table+':'+row.id,{...row});
   }
-  // payload 可以是單一物件，也可以是物件陣列（一次新增多筆，例如重複性工作）
-  async function resilientWrite(table, kind, payload, id){
-    const isBatch = Array.isArray(payload);
-    let body = isBatch ? payload.map(p => ({ ...p })) : { ...payload };
-    let missingCols = [];
-    for(let attempt=0; attempt<6; attempt++){
-      const query = kind === 'insert'
-        ? sb.from(table).insert(body)
-        : (Array.isArray(id) ? sb.from(table).update(body).in('id', id) : sb.from(table).update(body).eq('id', id));
-      const { error } = await query;
-      if(!error) return { error:null, missingCols };
-      const col = extractMissingColumn(error);
-      const hasCol = col && (isBatch ? (body.length > 0 && col in body[0]) : col in body);
-      if(hasCol){
-        if(isBatch) body.forEach(b => { delete b[col]; });
-        else delete body[col];
-        missingCols.push(col);
-        // 更新時如果欄位全被略過（例如只改了資料表沒有的欄位），就沒有東西需要寫入了
-        if(kind === 'update' && !isBatch && Object.keys(body).length === 0) return { error:null, missingCols };
-        continue;
+  async function resilientWrite(table,kind,payload,id){
+    const ids=Array.isArray(id)?id:[id];
+    const conflict={error:new Error('此紀錄已被修改或刪除，請保留輸入內容並重新載入最新版本。'),missingCols:[],conflict:true};
+    writing++;writeVersion++;
+    try{
+      let q;
+      if(kind==='insert')q=sb.from(table).insert(payload);
+      else{
+        if(!Object.keys(payload).length)return {error:null,missingCols:[]};
+        if(ids.length>1){
+          const groups=new Map();
+          for(const i of ids){
+            const r=originals.get(table+':'+i);
+            if(!r)return conflict;
+            const group=JSON.stringify(Object.keys(payload).map(k=>r[k]));
+            if(!groups.has(group))groups.set(group,[]);
+            groups.get(group).push(i);
+          }
+          if(groups.size>1){
+            for(const part of groups.values()){
+              const result=await resilientWrite(table,kind,payload,part);
+              if(result.error)return result;
+            }
+            return {error:null,missingCols:[]};
+          }
+        }
+        q=sb.from(table).update(payload);
+        q=ids.length===1?q.eq('id',ids[0]):q.in('id',ids);
+        // Compare only the columns being edited. Unrelated changes are preserved.
+        for(const key of Object.keys(payload)){
+          const rows=ids.map(i=>originals.get(table+':'+i));
+          if(rows.some(r=>!r||!(key in r)))return conflict;
+          const old=rows[0][key];
+          if(rows.every(r=>r[key]===old))q=old===null?q.is(key,null):q.eq(key,old);
+        }
       }
-      return { error, missingCols };
-    }
-    return { error:new Error('儲存失敗，欄位不符'), missingCols };
+      const {data,error}=await q.select('*');
+      if(error)return {error,missingCols:[]};
+      const count=kind==='insert'?(Array.isArray(payload)?payload.length:1):ids.length;
+      if(!data||data.length!==count)return conflict;
+      if(kind==='insert')remember(table,data);
+      else for(const row of data){
+        const before=originals.get(table+':'+row.id);
+        for(const key of Object.keys(payload))before[key]=row[key];
+      }
+      return {error:null,missingCols:[]};
+    }catch(error){return {error,missingCols:[]};}
+    finally{writing--;writeVersion++;requestSync();}
+  }
+  function saveError(r){
+    alert(r.conflict?'此筆資料與雲端版本不同，未覆寫。請先複製輸入內容，再關閉表單並重新整理。':'尚未儲存，請檢查網路後重試。輸入內容仍保留在表單中。');
+  }
+  let submitting=false;
+  document.addEventListener('click',e=>{
+    if(submitting){e.preventDefault();e.stopImmediatePropagation();}
+  },true);
+  window.addEventListener('beforeunload',e=>{
+    if(writing||submitting){e.preventDefault();e.returnValue='';}
+  });
+  function safeSubmit(fn){
+    return async function(e){
+      e.preventDefault();
+      if(submitting||!ready||writing){alert('資料仍在讀取或儲存，請稍後再試。');return;}
+      submitting=true;
+      const form=e.currentTarget;
+      form.inert=true;
+      try{await fn(e);}finally{form.inert=false;submitting=false;requestSync();}
+    };
   }
   let schemaWarningShown = false;
   function warnMissingColumns(cols){
@@ -1743,7 +1790,7 @@
     try{
       const { data, error } = await sb.from(TABLE).select('*').order('received', { ascending:false });
       if(error) throw error;
-      tasks = data || [];
+      tasks = data || [];remember(TABLE,tasks);
       tasks.forEach(t => {
         if(t.source === undefined || t.source === null) t.source = '';
         if(t.category === undefined || t.category === null) t.category = '';
@@ -1771,13 +1818,13 @@
     }
   }
   // 本機備份，主要資料以 Supabase 為主，localStorage 只作離線保險
-  function saveLocalBackup(){ localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks)); }
+  function saveLocalBackup(){ try{localStorage.setItem(STORAGE_KEY, JSON.stringify(tasks));}catch(e){console.warn(e);} }
 
   async function loadLoans(){
     try{
       const { data, error } = await sb.from(LOAN_TABLE).select('*').order('loan_date', { ascending:false });
       if(error) throw error;
-      loans = data || [];
+      loans = data || [];remember(LOAN_TABLE,loans);
       loans.forEach(l => {
         if(l.department === undefined || l.department === null) l.department = '';
         if(l.purpose === undefined || l.purpose === null) l.purpose = '';
@@ -1795,7 +1842,7 @@
       }catch(e2){ loans = []; }
     }
   }
-  function saveLoanLocalBackup(){ localStorage.setItem(LOAN_STORAGE_KEY, JSON.stringify(loans)); }
+  function saveLoanLocalBackup(){ try{localStorage.setItem(LOAN_STORAGE_KEY, JSON.stringify(loans));}catch(e){console.warn(e);} }
 
   function pad(n){ return String(n).padStart(2,'0'); }
   function toLocalDateValue(d){
@@ -2400,13 +2447,16 @@
   // 每一週（列）獨立計算：同一系列、日期相連、完成狀態相同的日子合併成一條直條。
   // 每週最多 MAX_BAR_LANES 條並排，放不下的維持原本一天一個標籤，避免擠壓格子。
   const MAX_BAR_LANES = 2;
+  function spanKey(t){
+    return t.seriesId && String(t.seriesId).startsWith('span_')?t.seriesId+':'+JSON.stringify([t.title,t.source,t.progress,t.category,t.urgency,t.onHold,t.holdNote]):null;
+  }
   function computeSpanBars(list, map, keys){
     const keyIndex = new Map(keys.map((k, i) => [k, i]));
     const rows = Math.ceil(keys.length / 7);
     const perRow = Array.from({ length: rows }, () => []);
     const bySeries = new Map();
     list.forEach(t => {
-      const sid = t.seriesId;
+      const sid = spanKey(t);
       if(sid && String(sid).startsWith('span_')){
         if(!bySeries.has(sid)) bySeries.set(sid, []);
         bySeries.get(sid).push(t);
@@ -2636,7 +2686,7 @@
   function collapseSpanEntries(entries){
     const bySeries = new Map();
     entries.forEach(e => {
-      const sid = e.t.seriesId;
+      const sid = spanKey(e.t);
       if(sid && String(sid).startsWith('span_')){
         if(!bySeries.has(sid)) bySeries.set(sid, []);
         bySeries.get(sid).push(e);
@@ -2645,7 +2695,7 @@
     const emitted = new Set();
     const out = [];
     entries.forEach(e => {
-      const sid = e.t.seriesId;
+      const sid = spanKey(e.t);
       const list = sid ? bySeries.get(sid) : null;
       if(!list || list.length < 2){ out.push(e); return; }
       if(emitted.has(sid)) return;
@@ -2654,7 +2704,7 @@
       const dates = list.map(x => x.dateStr).sort();
       // 這些天在系列裡是不是沒有缺漏（缺漏＝中間有幾天已完成或暫緩而不在清單裡）
       const firstRec = group[0].received, lastRec = group[group.length - 1].received;
-      const inRange = tasks.filter(x => x.seriesId === sid && x.received >= firstRec && x.received <= lastRec).length;
+      const inRange = tasks.filter(x => x.seriesId === group[0].seriesId && x.received >= firstRec && x.received <= lastRec).length;
       out.push({ t: group[0], dateStr: dates[0], group, rangeStart: dates[0], rangeEnd: dates[dates.length - 1], contiguous: inRange === group.length });
     });
     return out;
@@ -3168,7 +3218,7 @@
   }
 
   // ---- form submit ----
-  document.getElementById('taskForm').addEventListener('submit', async (e) => {
+  document.getElementById('taskForm').addEventListener('submit', safeSubmit(async (e) => {
     e.preventDefault();
     const title = document.getElementById('title').value.trim();
     const source = document.getElementById('source').value.trim();
@@ -3225,7 +3275,12 @@
         otherUpdates.push({ task:o, payload, prevVals });
       });
 
-      const prev = { title:t.title, source:t.source, progress:t.progress, category:t.category, received:t.received, deadline:t.deadline, urgency:t.urgency, seriesId:t.seriesId };
+      const updatePayload={...sharedChanges};
+      if(received!==t.received)updatePayload.received=received;
+      if(deadline!==t.deadline)updatePayload.deadline=deadline;
+      if(seriesId && seriesId!==t.seriesId)updatePayload.series_id=seriesId;
+      const upd=await resilientWrite(TABLE,'update',updatePayload,id);
+      if(upd.error){saveError(upd);return;}
       t.title = title; t.source = source; t.progress = progress; t.category = category; t.received = received; t.deadline = deadline; t.urgency = urgency;
       if(seriesId) t.seriesId = seriesId;
       otherUpdates.forEach(u => Object.assign(u.task, u.payload));
@@ -3244,21 +3299,6 @@
       saveLocalBackup();
       closeTaskModal();
       renderAll();
-
-      const updatePayload = { title, source, progress, category, received, deadline, urgency };
-      if(seriesId) updatePayload.series_id = seriesId;
-      const upd = await resilientWrite(TABLE, 'update', updatePayload, id);
-      warnMissingColumns(upd.missingCols);
-      if(upd.error){
-        console.error('更新到 Supabase 失敗：', upd.error);
-        alert('儲存修改失敗，請檢查網路連線或 Supabase 設定。');
-        Object.assign(t, prev);
-        otherUpdates.forEach(u => Object.assign(u.task, u.prevVals));
-        tasks = tasks.filter(x => !extraIds.has(x.id));
-        saveLocalBackup();
-        renderAll();
-        return;
-      }
 
       let missing = upd.missingCols;
 
@@ -3300,7 +3340,7 @@
       if(extraTasks.length){
         const rows = extraTasks.map(x => ({
           id:x.id, title, source, progress, category, received:x.received, deadline:x.deadline, urgency, done:false,
-          completed_at:null, complete_note:'', on_hold:false, hold_note:'', series_id:seriesId
+          completed_at:null, complete_note:'', series_id:seriesId
         }));
         const ins = await resilientWrite(TABLE, 'insert', rows.length === 1 ? rows[0] : rows);
         warnMissingColumns(ins.missingCols);
@@ -3349,7 +3389,7 @@
       const rows = newTasks.map(t => {
         const row = {
           id:t.id, title, source, progress, category, received:t.received, deadline:t.deadline, urgency, done:false,
-          completed_at:null, complete_note:'', on_hold:false, hold_note:''
+          completed_at:null, complete_note:''
         };
         if(t.seriesId) row.series_id = t.seriesId; // 只有系列工作才寫入，一般工作的寫入內容維持不變
         return row;
@@ -3366,7 +3406,7 @@
         alertMissingSeriesColumn();
       }
     }
-  });
+  }));
 
   // ---- shared action handling (list cards + modal cards) ----
   // ---- mark-as-done modal ----
@@ -3469,7 +3509,7 @@
     openHoldModal(id, parseGroupIds(idsStr));
   }
 
-  document.getElementById('holdForm').addEventListener('submit', async (e) => {
+  document.getElementById('holdForm').addEventListener('submit', safeSubmit(async (e) => {
     e.preventDefault();
     if(!pendingHoldId) return;
     const ids = pendingHoldGroup || [pendingHoldId];
@@ -3477,6 +3517,9 @@
     if(!targets.length) return;
     const holdNote = holdNoteInput.value.trim();
     const targetOnHold = pendingHoldTarget;
+    if(targets.some(t=>!Object.hasOwn(originals.get(TABLE+':'+t.id)||{},'on_hold') || !Object.hasOwn(originals.get(TABLE+':'+t.id)||{},'hold_note'))){
+      alert('暫緩尚未儲存。請先確認連線及資料庫的 on_hold 和 hold_note 欄位。備註保留在表單內。');return;
+    }
 
     const prevs = new Map(targets.map(t => [t.id, { onHold:t.onHold, holdNote:t.holdNote }]));
     targets.forEach(t => { t.onHold = targetOnHold; t.holdNote = holdNote; });
@@ -3491,14 +3534,14 @@
       saveLocalBackup();
       renderAll();
     }
-  });
+  }));
   document.getElementById('holdModalClose').addEventListener('click', closeHoldModal);
   document.getElementById('holdCancelBtn').addEventListener('click', closeHoldModal);
   holdModalOverlay.addEventListener('click', (e) => {
     if(e.target.id === 'holdModalOverlay') closeHoldModal();
   });
 
-  document.getElementById('completeForm').addEventListener('submit', async (e) => {
+  document.getElementById('completeForm').addEventListener('submit', safeSubmit(async (e) => {
     e.preventDefault();
     if(!pendingCompleteId) return;
     const ids = pendingCompleteGroup || [pendingCompleteId];
@@ -3521,7 +3564,7 @@
       saveLocalBackup();
       renderAll();
     }
-  });
+  }));
   document.getElementById('completeModalClose').addEventListener('click', closeCompleteModal);
   document.getElementById('completeCancelBtn').addEventListener('click', closeCompleteModal);
   completeModalOverlay.addEventListener('click', (e) => {
@@ -3866,7 +3909,7 @@
     loanContractNameInput.focus();
   }
 
-  document.getElementById('loanForm').addEventListener('submit', async (e) => {
+  document.getElementById('loanForm').addEventListener('submit', safeSubmit(async (e) => {
     e.preventDefault();
     const contract_name = loanContractNameInput.value.trim();
     const borrower = loanBorrowerInput.value.trim();
@@ -3885,22 +3928,16 @@
       const id = editingLoanId;
       const l = loans.find(x => x.id === id);
       if(!l) return;
-      const prev = { contract_name:l.contract_name, borrower:l.borrower, department:l.department, loan_date:l.loan_date, expectedReturn:l.expectedReturn, purpose:l.purpose, note:l.note };
+      const changes={contract_name,borrower,department,loan_date,expected_return,purpose,note};
+      for(const key of Object.keys(changes))if(changes[key]===(key==='expected_return'?l.expectedReturn:l[key]))delete changes[key];
+      const result=await resilientWrite(LOAN_TABLE,'update',changes,id);
+      if(result.error){saveError(result);return;}
       l.contract_name = contract_name; l.borrower = borrower; l.department = department;
       l.loan_date = loan_date; l.expectedReturn = expected_return; l.purpose = purpose; l.note = note;
       saveLoanLocalBackup();
       closeLoanModal();
       renderContractAll();
 
-      const { error, missingCols } = await resilientWrite(LOAN_TABLE, 'update', { contract_name, borrower, department, loan_date, expected_return, purpose, note }, id);
-      warnMissingColumns(missingCols);
-      if(error){
-        console.error('更新合約借閱資料失敗：', error);
-        alert('儲存修改失敗，請檢查網路連線，或確認 Supabase 是否已建立 contract_loans 資料表。');
-        Object.assign(l, prev);
-        saveLoanLocalBackup();
-        renderContractAll();
-      }
     }else{
       // ---- add new loan ----
       const newLoan = {
@@ -3926,7 +3963,7 @@
         renderContractAll();
       }
     }
-  });
+  }));
 
   // ---- 標記歸還 modal ----
   const loanReturnModalOverlay = document.getElementById('loanReturnModalOverlay');
@@ -3968,7 +4005,7 @@
     }
   }
 
-  document.getElementById('loanReturnForm').addEventListener('submit', async (e) => {
+  document.getElementById('loanReturnForm').addEventListener('submit', safeSubmit(async (e) => {
     e.preventDefault();
     if(!pendingReturnLoanId) return;
     const id = pendingReturnLoanId;
@@ -3994,7 +4031,7 @@
       saveLoanLocalBackup();
       renderContractAll();
     }
-  });
+  }));
   document.getElementById('loanReturnModalClose').addEventListener('click', closeLoanReturnModal);
   document.getElementById('loanReturnCancelBtn').addEventListener('click', closeLoanReturnModal);
   loanReturnModalOverlay.addEventListener('click', (e) => {
@@ -4025,14 +4062,90 @@
     if(delBtn){ deleteLoan(delBtn.dataset.id); }
   });
 
+
+  // INA live sync v1. Reconcile server snapshots without reloading the page.
+  let ready=false, reading=false, pending=false;
+  const editing=()=>Array.from(document.querySelectorAll('.modal-overlay')).some(el=>el.getClientRects().length);
+  function normalizeRows(tasks, loans){
+      tasks.forEach(t => {
+        if(t.source === undefined || t.source === null) t.source = '';
+        if(t.category === undefined || t.category === null) t.category = '';
+        if(t.progress === undefined || t.progress === null) t.progress = '';
+        t.completedAt = t.completed_at || null;
+        t.completeNote = t.complete_note || '';
+        t.onHold = !!t.on_hold;
+        t.holdNote = t.hold_note || '';
+        t.seriesId = t.series_id || '';
+        // migrate old urgency values (high/mid/low) to new scheme
+        if(t.urgency === 'mid') t.urgency = 'normal';
+        if(t.urgency === 'low') t.urgency = 'note';
+        if(!urgencyLabel[t.urgency]) t.urgency = 'normal';
+        // migrate old datetime values to date-only
+        if(t.received && t.received.includes('T')) t.received = t.received.split('T')[0];
+        if(t.deadline && typeof t.deadline === 'string' && t.deadline.includes('T')) t.deadline = t.deadline.split('T')[0];
+      });
+      loans.forEach(l => {
+        if(l.department === undefined || l.department === null) l.department = '';
+        if(l.purpose === undefined || l.purpose === null) l.purpose = '';
+        if(l.note === undefined || l.note === null) l.note = '';
+        l.expectedReturn = l.expected_return || null;
+        l.returnDate = l.return_date || null;
+        l.returnNote = l.return_note || '';
+      });
+
+  }
+  const fingerprint=rows=>JSON.stringify(rows.map(r=>JSON.stringify(r,Object.keys(r).sort())).sort());
+  async function reconcile(){
+    if(!ready || submitting || reading || writing || editing() || document.hidden){pending=true;return;}
+    pending=false;
+    reading=true;
+    const revision=writeVersion;
+    const before=JSON.stringify([tasks,loans]);
+    const controller=new AbortController();
+    const timeout=setTimeout(()=>controller.abort(),12000);
+    try{
+      const results=await Promise.all([
+        sb.from(TABLE).select('*').order('received',{ascending:false}).abortSignal(controller.signal),
+        sb.from(LOAN_TABLE).select('*').order('loan_date',{ascending:false}).abortSignal(controller.signal)
+      ]);
+      if(submitting || writing || writeVersion!==revision || editing() || before!==JSON.stringify([tasks,loans])){pending=true;return;}
+      const [a,b]=results.map(r=>r.error || !Array.isArray(r.data)?null:r.data);
+      if(a)remember(TABLE,a);if(b)remember(LOAN_TABLE,b);normalizeRows(a||[],b||[]);
+      const taskChange=a && fingerprint(a)!==fingerprint(tasks);
+      const loanChange=b && fingerprint(b)!==fingerprint(loans);
+      if(a)tasks=a;
+      if(b)loans=b;
+      if(taskChange || loanChange){renderAll();renderContractAll();}
+      try{if(a&&taskChange)saveLocalBackup();if(b&&loanChange)saveLoanLocalBackup();}catch(err){console.warn(err);}
+      document.documentElement.dataset.inaSync=a&&b?'ok':'partial';
+    }catch(err){console.warn('同步稍後重試',err);}
+    finally{clearTimeout(timeout);reading=false;}
+  }
+  let scheduled;
+  function requestSync(){clearTimeout(scheduled);scheduled=setTimeout(reconcile,350);}
+  window.addEventListener('online',requestSync);
+  window.addEventListener('focus',requestSync);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)requestSync();});
+  document.addEventListener('click',()=>{if(pending&&!editing())requestSync();});
+  setInterval(reconcile,15000);
+  function startSync(){
+    ready=true;
+    requestSync();
+    const channel=sb.channel('ina-schedule-live-v1');
+    for(const table of [TABLE,LOAN_TABLE])
+      channel.on('postgres_changes',{event:'*',schema:'public',table},requestSync);
+    channel.subscribe(state=>{if(state==='SUBSCRIBED')requestSync();});
+  }
   // refresh periodically so overdue badges / calendar stay live
   setInterval(() => { renderAll(); renderContractAll(); }, 60000);
 
   (async function init(){
     await load();
     await loadLoans();
+    saveLocalBackup();saveLoanLocalBackup();
     renderAll();
     renderContractAll();
+    startSync();
   })();
 })();
 </script>
